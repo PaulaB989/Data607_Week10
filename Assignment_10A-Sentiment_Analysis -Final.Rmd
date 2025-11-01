@@ -1,0 +1,448 @@
+---
+title: "Assignment 10A - Sentiment Analysis"
+author: "Paula Brown"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+    theme: cosmo
+    self_contained: true
+---
+# INTRO
+
+In this R Markdown file, I will explore the tidytext package and demonstrate how multiple sentiment lexicons can be used to infer whether a section of text conveys a positive or negative sentiment.
+
+I’ll begin by configuring the R Markdown settings and loading the necessary packages for analysis. The primary example code from Chapter 2 of _Text Mining with R: A Tidy Approach_ by Julia Silge and David Robinson will serve as my foundation, which I will then extend. This book provides a practical framework for applying tidy principles to text analysis and is available online at https://www.tidytextmining.com (Silge & Robinson, 2017).
+
+## Configuring R Markdown settings
+
+This is a setup chunk that configures global options for all subsequent code chunks in the document.
+"include=FALSE" means the chunk itself won't appear in the final rendered document (neither code nor output).
+
+"knitr::opts_chunk$set(echo = TRUE)" sets the default behavior so that code will be shown (echoed) in the output for all other chunks unless overridden. It's useful for transparency and teaching.
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+This sets the CRAN mirror to a specific URL (https://cran.rstudio.com) so that any package installations during the session use this repository.
+
+"echo=TRUE" means the code will be displayed in the rendered document, which can be helpful for reproducibility or documentation.
+```{r choose_CRAN_Mirror, echo=TRUE}
+options(repos = c(CRAN = "https://cran.rstudio.com"))
+```
+
+## Install and load necessary packages
+
+The following code automatically installs and loads required packages. 
+```{r init2, echo=TRUE}
+req_packages <- c("DBI","RMySQL","dplyr","dbplyr","knitr","tidyr", "readr", "stringr","tibble", "rmarkdown", "purrr", "lubridate", "here", "httr2", "httr", "janitor", "RCurl","rvest","xml2","jsonlite","kableExtra", "tidytext","janeaustenr", "geniusr","sentimentr","syuzhet","ggplot2","ggwordcloud","wordcloud2","wordcloud","reshape2")
+for (pkg in req_packages) {
+  if (!require(pkg, character.only = TRUE)) {
+    message(paste("Installing package:", pkg))
+    install.packages(pkg, dependencies = TRUE)
+  } else {
+    message(paste(pkg, " already installed."))
+  }
+  library(pkg, character.only = TRUE)
+}
+```
+
+## Example: Jane Austen Corpus
+
+Following the approach from Chapter 2, we tokenize Jane Austen's works:
+```{r primary_code}
+tidy_books <- austen_books() %>%
+  group_by(book) %>%
+  mutate(
+    linenumber = row_number(),
+    chapter = cumsum(str_detect(text, 
+                                regex("^chapter [\\divxlc]", 
+                                      ignore_case = TRUE)))) %>%
+  ungroup() %>%
+  unnest_tokens(word, text)
+
+kable(head(tidy_books,5), align = rep('l', ncol(tidy_books)))%>% #Preview first 5 rows of tidied book data
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+
+# Analysis of Song Lyrics 
+
+I now explore text mining using a different corpus. The corpus will consist of song lyrics scraped from the internet using an API token from Genius.com via the `geniusr` package.
+
+## Retrieve Artist Information
+
+Retrieve the artist ID via the "search_artist()" function to locate song lyrics.
+```{r genius_artist}
+#genius_api_tk <- Sys.getenv("GENIUS_API_TOKEN")
+#genius_token(genius_api_tk) #Since there are issues with the genius_token() function in the package geniusr, we will do a workaround that may be redundant but gets the job done.
+
+Sys.setenv("GENIUS_API_TOKEN"=Sys.getenv("GENIUS_API_TOKEN"))
+
+# Search artist
+artist_raw <- search_artist("Cynthia Erivo")
+
+# Convert to data frame without altering column names
+artist_df <- as.data.frame(artist_raw)
+
+# Display with styling
+kable(artist_df, align = rep("l", ncol(artist_df))) %>%
+  kable_styling(position = "left", bootstrap_options = c("basic", "bordered", "condensed")) %>%
+  scroll_box(height = "150px")
+
+
+```
+
+## Find Target Song
+
+Find a song to analyze the lyrics.
+```{r genius_song}
+#Search songs
+songs <- search_song("Stand Up")
+
+#Filter songs for artist ID = 263409 (Cynthia Erivo)
+artist_songs <- songs %>%
+  filter(artist_id == 263409)
+
+#Display filtered songs
+kable(artist_songs, align = rep("l", ncol(artist_songs))) %>% # "align = rep("l", ncol(your_table)))" aligns text to the left
+  kable_styling(position = "left", bootstrap_options = c("basic","condensed","bordered"))%>%
+  scroll_box(height = "100px")
+```
+## Extract Lyrics from Genius API
+
+```{r get_genius_lyrics}
+token <- Sys.getenv("GENIUS_ACCESS_TOKEN")  #Make sure this returns your token
+
+res <- GET(
+  url = "https://api.genius.com/songs/4971319",
+  add_headers(Authorization = paste("Bearer", token))
+)
+
+content <- content(res, as = "parsed", simplifyVector = TRUE)
+#str(content)
+
+song_meta <- content$response$song
+
+artist_song_info <- tibble(
+  title = song_meta$title,
+  artist = song_meta$artist_names,
+  url = song_meta$url,
+  release_date = song_meta$release_date,
+  pageviews = song_meta$pageviews,
+  annotation_count = song_meta$annotation_count
+)
+kable(artist_song_info, align = rep("l", ncol(artist_songs))) %>%
+  kable_styling(bootstrap_options = c("basic","condensed","bordered")) %>%
+  scroll_box(height = "100px")
+```
+
+## Scrape Lyrics from the Web Page
+
+```{r pull_placeholder_language}
+song_url <- artist_song_info$url # assign URL in the dataset to "song_url"
+song_page <- read_html(song_url) # read the song lyrics from the URL provided
+
+#Extract the lyrics text
+song_lyrics <- song_page %>%
+  html_nodes(xpath = "//div[contains(@class, 'Lyrics__Container')]") 
+
+#Detect <br> tags and insert \n line breaks to preserve the original line structure shown on the website.
+  lyrics <- song_lyrics %>%
+  html_children() %>%
+  map_chr(~ {
+    xml_find_all(.x, ".//br") %>% xml_add_sibling("text", "\n")
+    xml_text(.x)
+  }) %>%
+  paste(collapse = "\n")
+  
+  # Build a tibble that keeps only lines with actual content — skip any blank or empty rows
+  lyrics_df <- tibble(
+  line = 1:length(strsplit(lyrics, "\n")[[1]]),
+  text = strsplit(lyrics, "\n")[[1]]
+) %>%
+ filter(nchar(text) > 0)
+
+kable(lyrics_df, align = rep("l", ncol(lyrics_df)))%>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+
+## Tokenize Lyrics
+
+```{r unnest}
+unnested_lyrics <- lyrics_df %>%
+  unnest_tokens(word, text)
+
+kable(head(unnested_lyrics,20), align = rep("l", ncol(unnested_lyrics))) %>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))%>%
+  scroll_box(height = "300px")
+
+```
+
+# Sentiment Analysis
+
+## NRC Lexicon Analysis
+
+## NRC Lexicon
+The NRC lexicon categorizes words into emotions (anger, fear, joy, etc.) and general sentiments (positive/negative). Some words may have multiple labels.
+```{r analyze_nrc_sentiment}
+#Count sentiment-tagged words
+nrc_lex <- get_sentiments("nrc")
+unnested_lyrics %>%
+inner_join(nrc_lex, by = "word")%>%
+  count(word,sentiment, sort=TRUE)
+
+```
+Total NRC sentiment counts.
+```{r count_nrc_sentiment}
+unnested_lyrics %>%
+inner_join(nrc_lex, by = "word")%>%
+  count(sentiment, sort=TRUE)
+```
+### Sentiment Bucketing
+Place the sentiments into 3 buckets, positive, negative, and neutral.
+```{r bucket_nrc_sentiments}
+nrc_sentiment <- unnested_lyrics %>%
+  inner_join(get_sentiments("nrc"), by = "word") %>%
+  mutate(sentiment_bucket = case_when(
+    sentiment %in% c("positive", "trust", "joy") ~ "Positive",
+    sentiment %in% c("negative", "fear", "disgust", "anger") ~ "Negative",
+    TRUE ~ "Neutral"
+  ))
+kable(nrc_sentiment, align = rep('l', ncol(nrc_sentiment)))%>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+
+### NRC Sentiment Distribution
+Graph the nrc_sentiment percentages
+```{r nrc_percentages_plot}
+nrc_sentiment %>%
+  count(sentiment_bucket) %>%
+  mutate(percent = n / sum(n)*100) %>%
+  ggplot(aes(x = sentiment_bucket, y = percent, fill = sentiment_bucket)) +
+  geom_col(width = 0.75, show.legend = FALSE) +
+  scale_fill_manual(values = c("Positive" = "turquoise","Negative" = "maroon", "Neutral" = "grey"))+
+  scale_y_continuous(labels = scales::percent_format(scale = 1)) +
+  labs(title = "Sentiment Distribution in Lyrics (NRC Lexicon)",
+       subtitle = "Based on word-level sentiment analysis",
+       x = "Sentiment Category", y = "Percentage of Words")+
+  geom_text(aes(label = paste0(round(percent,2), "%")), vjust = -0.5)
+```
+
+### Word Cloud Visualizations
+This word cloud visualizes the most frequently used words in the lyrics after removing stop words. Words that appear more often are displayed in larger font sizes, making it easy to identify dominant themes or repeated expressions.
+```{r nrc_sentiment_basic_word_cloud}
+nrc_sentiment %>%
+  anti_join(stop_words) %>%
+  count(word) %>%
+  with(wordcloud(word, n))#, max.words = 100))
+```
+This word cloud shows how frequently sentiment-tagged words appear in the lyrics. Larger words occur more often, and their color indicates whether they’re associated with positive, negative, or neutral emotion. While the layout loosely groups words near sentiment labels, it’s the color that truly defines their emotional tone.” 
+```{r nrc_sentiment_word_cloud_detailed}
+#Forcing a level so that the assigned colors align with each bucket listed.
+nrc_sentiment$sentiment_bucket <- factor(nrc_sentiment$sentiment_bucket,
+                                         levels = c("Positive", "Negative", "Neutral"))
+word_freq2 <- nrc_sentiment %>%
+  anti_join(stop_words, by = "word") %>%
+  count(word, sentiment_bucket, sort = TRUE)
+
+word_matrix <- acast(word_freq2, word ~ sentiment_bucket, value.var = "n", fill = 0)
+
+# Plot comparison word cloud with custom colors
+comparison.cloud(word_matrix,
+                 colors = c("turquoise", "maroon", "grey"),  # Positive, Negative, Neutral
+                # max.words = 100,
+                 title.size = 1.5,
+                 main = "Word Cloud by Sentiment Bucket")
+
+```
+
+### Detailed Sentiment Breakdown
+
+Here's a detailed breakdown of each sentiment bucket, showing how many words are associated with each NRC sentiment category. The bar lengths represent word counts, and the colors indicate which bucket (Positive, Negative, or Neutral) each sentiment belongs to.
+```{r nrc_detailed_breakdown}
+nrc_sentiment %>%
+  count(sentiment_bucket, sentiment) %>%
+  ggplot(aes(x = reorder(sentiment, n), y = n, fill = sentiment_bucket)) +
+  geom_col(width = 0.75, show.legend = TRUE) +
+  coord_flip() +
+  facet_wrap(~ sentiment_bucket, scales = "free_y") +
+  scale_fill_manual(values = c("Positive" = "turquoise","Negative" = "maroon", "Neutral" = "grey"),
+                    name = "Sentiment Category")+
+  labs(title = "Detailed NRC Sentiment Breakdown",
+       x = "Sentiment", y = "Word Count")
+```
+
+## Bing Lexicon Analysis
+
+## Bing Lexicon 
+The Bing lexicon provides a simpler binary classification: positive or negative.
+
+This code analyzes the lyrics using the Bing sentiment lexicon. It joins each word with its sentiment label (positive or negative), counts how often each sentiment-tagged word appears per line, and then calculates a net sentiment score by subtracting the number of negative words from positive ones. 
+```{r bing_sentiments}
+
+bing_sentiment <- unnested_lyrics %>%
+  inner_join(get_sentiments("bing")) %>%
+  count(word, index = line,sentiment) %>%
+  pivot_wider(names_from = sentiment, values_from = n, values_fill = 0) %>% 
+  mutate(sentiment = positive - negative)
+head(bing_sentiment) #let's preview this data
+
+#Calculate the percentage of negative and positive sentiments for the bing lexicon
+bing_percent <- unnested_lyrics %>%
+  inner_join(get_sentiments("bing"), by = "word") %>%
+  count(sentiment) %>%
+  mutate(percent = round(n / sum(n) *100,2))
+kable(bing_percent, align = rep('l', ncol(bing_percent))) %>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+
+### Bing Sentiment Distribution
+
+We now plot the percentages of negative and positive words
+```{r bing_sentiment_plot}
+bing_percent <- bing_percent %>%
+  mutate(sentiment = recode(sentiment,
+                            "positive" = "Positive",
+                            "negative" = "Negative"))
+
+  ggplot(bing_percent, aes(x = sentiment, y = percent, fill = sentiment)) +
+   geom_col(width = 0.75, show.legend = FALSE) +
+    scale_fill_manual(values = c("Positive" = "turquoise","Negative" = "maroon"))+
+    scale_y_continuous(labels = scales::percent_format(scale = 1)) +
+    labs(title = "Sentiment Distribution (Bing Lexicon)",
+    x = "Sentiment", y = "Percentage of Words")+
+    geom_text(aes(label = paste0(round(percent,2), "%")), vjust = -0.5)
+
+```
+
+## AFINN Lexicon Analysis
+
+## AFINN Lexicon
+The AFINN lexicon assigns numeric scores from -5 (very negative) to +5 (very positive) to each word.
+
+
+This code analyzes the lyrics using the AFINN sentiment lexicon. It joins each word in the lyrics with its AFINN score, then groups by word and line index to calculate a cumulative sentiment value per word occurrence. Each word is then bucketed into "Positive", "Negative", or "Neutral" based on its score.
+```{r afinn_sentiment}
+afinn_sentiment <- unnested_lyrics %>%
+  inner_join(get_sentiments("afinn")) %>%
+  group_by(word, index = line) %>%
+  summarise(sentiment = sum(value),.groups = "drop") %>% 
+mutate(sentiment_bucket = case_when(
+    sentiment > 0  ~ "Positive",
+    sentiment < 0 ~ "Negative",
+    TRUE ~ "Neutral"))
+kable(afinn_sentiment, align = rep('l', ncol(afinn_sentiment)))%>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+
+### AFINN Sentiment Distribution
+
+We now plot percentages of negative and positive AFINN sentiments
+```{r plot_afinn}
+  afinn_sentiment %>%
+  count(sentiment_bucket) %>%
+  mutate(percent = n / sum(n)*100) %>%
+  ggplot(aes(x = sentiment_bucket, y = percent, fill = sentiment_bucket)) +
+  geom_col(width = 0.75, show.legend = FALSE) +
+  scale_fill_manual(values = c("Positive" = "turquoise","Negative" = "maroon", "Neutral" = "grey"))+
+  scale_y_continuous(labels = scales::percent_format(scale = 1)) +
+  labs(title = "Sentiment Distribution in Lyrics (AFINN Lexicon)",
+       x = "Sentiment Category", y = "Percentage of Words")+
+  geom_text(aes(label = paste0(round(percent,2), "%")), vjust = -0.5)
+```
+
+### AFINN Score Summary
+Since my graph is displaying 50% negative and 50% positive emotions, I summarize the AFINN score to determine if the overall sentiment is positive or negative.
+```{r afinn_sentiment_score}
+afinn_summary <- unnested_lyrics %>%
+  inner_join(get_sentiments("afinn")) %>%
+  summarise(
+    total_score = sum(value),
+    total_positive = sum(value[value > 0]),
+    total_negative = sum(value[value < 0])
+  )
+kable(afinn_summary, align = rep('l', ncol(afinn_summary)))%>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+## Interpretation
+The AFINN summary shows that the total sentiment score is positive, and the cumulative strength of positive word scores outweighs the negative ones. Therefore, the AFINN lexicon interprets the overall emotional tone of the song as positive.
+
+# Line-Level Sentiment Analysis
+
+We analyze sentiment at the sentence/line level using the `syuzhet` package's "afinn", "bing", and "syuzhet" methods.
+```{r compare sentiments}
+lyrics_df2 <- lyrics_df %>%
+  mutate(
+    syuzhet_score = get_sentiment(text, method = "syuzhet"),
+    afinn_score = get_sentiment(text, method = "afinn"),
+    bing_score = get_sentiment(text, method = "bing")
+  )
+kable(lyrics_df2, align = rep('l', ncol(lyrics_df2)))%>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+
+## Comparison of Methods
+
+Graph each method's score to compare
+```{r plot_afinn_bing_syuzhet}
+
+#Reshape data to long format to plot comparison
+lyrics_long <- lyrics_df2 %>%
+  select(line, afinn_score, bing_score, syuzhet_score) %>%
+  pivot_longer(cols = c(afinn_score, bing_score, syuzhet_score), names_to = "method", values_to = "score") %>%
+ mutate(method = str_remove(method, "_score") %>% str_to_title())
+
+#Plot the data
+ggplot(lyrics_long, aes(x = line, y = score, color = method)) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1.5, alpha = 0.7) +
+  labs(
+    title = "Sentiment Scores Across Lyrics",
+    subtitle = "Comparing three sentiment analysis methods",
+    x = "Lyric Line Number",
+    y = "Sentiment Score",
+    color = "Method"
+  ) +
+  theme_minimal()
+```
+
+## Sentiment Summary
+
+Total score calculated for each sentiment method
+```{r score_totals}
+sentiment_score_summary <- lyrics_df2 %>%
+  summarise(
+    total_afinn_score = sum(afinn_score),
+    total_bing_score = sum(bing_score),
+    total_syuzhet_score = sum(syuzhet_score)
+  )
+kable(sentiment_score_summary, align = rep('l', ncol(sentiment_score_summary)))%>%
+  kable_styling(bootstrap_options = c("basic","bordered","condensed"))
+```
+## Key Finding: 
+All three methods produce positive total scores, indicating that "Stand Up" by Cynthia Erivo is classified as a positive song across all sentiment analysis approaches.
+
+# CONCLUSION:
+
+This analysis examined the song "Stand Up" by Cynthia Erivo using multiple sentiment analysis approaches:
+
+1. **Word-level analysis** using NRC, Bing, and AFINN lexicons
+2. **Line-level analysis** using the `syuzhet` package with three different methods
+
+**Key Findings:**
+
+- The NRC lexicon shows a predominance of positive emotions (trust, joy, anticipation)
+- The Bing lexicon indicates approximately 55% positive words
+- The AFINN lexicon produces a total positive score (Total Score = 2)
+- All line-level sentiment methods (afinn, bing, syuzhet) yield positive total scores
+
+**Conclusion:**
+
+Based on the evidence across multiple sentiment analysis methods, we can conclude that the song "Stand Up" by artist "Cynthia Erivo" is a positive song. 
+
+# References
+
+Silge, J., & Robinson, D. (2017). *Text Mining with R: A Tidy Approach*. O'Reilly Media. <https://www.tidytextmining.com>
